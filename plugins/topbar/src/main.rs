@@ -3663,12 +3663,51 @@ unsafe fn msix_app_id(lnk: &str) -> Option<String> {
     fly::apps_folder().into_iter().map(|a| a.1).find(|id| id.to_lowercase().starts_with(&prefix))
 }
 
-/// Starts a Store app by its app id. false = it did not start (the caller falls back to explorer).
-unsafe fn activate_app(aumid: &str) -> bool {
+/// Only call from a non-elevated process with COM initialized. Keep the original
+/// shortcut for the Explorer fallback if activation fails.
+unsafe fn activate_app(aumid: &str, path: &str) -> bool {
     use windows::Win32::UI::Shell::{ACTIVATEOPTIONS, ApplicationActivationManager, IApplicationActivationManager};
-    CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL)
+    let activated = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL)
         .and_then(|m| m.ActivateApplication(PCWSTR(wide(aumid).as_ptr()), PCWSTR::null(), ACTIVATEOPTIONS(0)))
-        .is_ok()
+        .is_ok();
+    if !activated {
+        open_via_explorer(path);
+    }
+    activated
+}
+
+const ACTIVATE_APP: &str = "--activate-app";
+
+// Packaged desktop apps (e.g. Teams) can inherit the activating process's
+// elevation. Keep the activation manager even when Explorer is not the shell.
+unsafe fn open_app(id: &str, path: &str) {
+    match winrust_common::proc::try_elevated() {
+        Some(false) => {
+            activate_app(id, path);
+        }
+        Some(true) => {
+            let started = std::env::current_exe().is_ok_and(|exe| winrust_common::launch::session_helper(&exe, &[ACTIVATE_APP, id, path]));
+            if !started {
+                eprintln!("Could not start the session helper for {id}");
+            }
+        }
+        None => eprintln!("Could not determine elevation for {id}"),
+    }
+}
+
+// Run before the single-instance check. Never recurse or fall back to an
+// elevated activation if the session process itself was elevated.
+unsafe fn activation_helper(args: &[String], elevated: Option<bool>) -> i32 {
+    let [id, path] = args else { return 2 };
+    if elevated != Some(false) || id.is_empty() || path.is_empty() {
+        return 2;
+    }
+    if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+        return 1;
+    }
+    let activated = activate_app(id, path);
+    windows::Win32::System::Com::CoUninitialize();
+    i32::from(!activated)
 }
 
 /// Opens a file, shortcut, URI or program with the desktop user's normal token: the bar itself may run elevated (see the
@@ -3695,7 +3734,8 @@ unsafe fn open(path: &[u16]) {
     // Store (MSIX) apps: by app id through the activation manager. A path into the protected package folder ("no app
     // associated") and shell:AppsFolder via explorer ("class not registered" when Explorer is not the shell) both fail.
     let aumid = if p.to_lowercase().starts_with(r"shell:appsfolder\") { Some(p[r"shell:appsfolder\".len()..].to_string()) } else { msix_app_id(&p) };
-    if aumid.is_some_and(|id| activate_app(&id)) {
+    if let Some(id) = aumid {
+        open_app(&id, &p);
         return;
     }
     // A program is a path to Explorer, and Explorer is not the shell on a WinRust machine: `explorer.exe wt.exe` only
@@ -3704,13 +3744,17 @@ unsafe fn open(path: &[u16]) {
         winrust_common::launch::program(&p);
         return;
     }
+    open_via_explorer(&p);
+}
+
+unsafe fn open_via_explorer(p: &str) {
     // Everything else through explorer.exe: it hands paths, shortcuts, shell addresses and URIs to the shell with the
     // desktop user's normal token. ShellExecuteW from here would inherit this bar's admin rights, and an elevated app
     // cannot receive files dragged in from normal windows (UIPI), and PrtSc / Win+Shift+S (ms-screenclip:) do not work
     // when started elevated. With an argument and no explorer shell running, explorer.exe hands the target to its COM
     // host and does not become a shell or raise a taskbar.
-    if Command::new("explorer.exe").arg(&p).spawn().is_err() {
-        ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&p).as_ptr(), null(), null(), SW_SHOWNORMAL);
+    if Command::new("explorer.exe").arg(p).spawn().is_err() {
+        ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(p).as_ptr(), null(), null(), SW_SHOWNORMAL);
     }
 }
 
@@ -4832,6 +4876,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 fn main() {
     unsafe {
+        if std::env::args().nth(1).as_deref() == Some(ACTIVATE_APP) {
+            let args = std::env::args().skip(2).collect::<Vec<_>>();
+            std::process::exit(activation_helper(&args, winrust_common::proc::try_elevated()));
+        }
         if std::env::args().any(|a| a == "--restore") {
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
             forget_taskbar_state();
@@ -5034,6 +5082,18 @@ mod pin_match_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn activation_helper_requires_normal_token_and_both_arguments() {
+        let args = ["Example_123!App".to_string(), r"shell:AppsFolder\Example_123!App".to_string()];
+        unsafe {
+            for state in [Some(true), None] {
+                assert_eq!(super::activation_helper(&args, state), 2);
+            }
+            assert_eq!(super::activation_helper(&args[..1], Some(false)), 2);
+            assert_eq!(super::activation_helper(&[String::new(), args[1].clone()], Some(false)), 2);
+        }
+    }
+
     #[test]
     fn switcher_close_preserves_selection_until_the_window_closes() {
         use super::*;

@@ -73,15 +73,26 @@ pub fn program(target: &str) -> bool {
 pub(crate) fn executable_args(exe: &Path, args: &[&str]) -> bool {
     use std::{os::windows::process::CommandExt, process::Stdio};
     if elevated() {
-        let mut cmdline = quoted_arg(&exe.to_string_lossy());
-        for arg in args {
-            cmdline.push(' ');
-            cmdline.push_str(&quoted_arg(arg));
-        }
+        let cmdline = command_line(exe, args);
         return as_session_user(&cmdline)
             || Command::new("runas").args(["/trustlevel:0x20000", &cmdline]).creation_flags(NO_WINDOW).spawn().is_ok();
     }
     Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
+}
+
+/// Start a one-shot helper with the desktop user's token. No runas fallback: the
+/// caller needs the actual session token and must know if the helper could not start.
+pub fn session_helper(exe: &Path, args: &[&str]) -> bool {
+    as_session_user(&command_line(exe, args))
+}
+
+fn command_line(exe: &Path, args: &[&str]) -> String {
+    let mut cmdline = quoted_arg(&exe.to_string_lossy());
+    for arg in args {
+        cmdline.push(' ');
+        cmdline.push_str(&quoted_arg(arg));
+    }
+    cmdline
 }
 
 /// Windows doubles backslashes before a literal quote or the closing quote of an argument.
@@ -198,6 +209,15 @@ fn shell_execute(target: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::is_program;
+
+    #[test]
+    fn helper_keeps_app_id_and_shortcut_as_separate_arguments() {
+        let exe = std::path::Path::new(r"C:\Program Files\topbar\topbar.exe");
+        assert_eq!(
+            super::command_line(exe, &["--activate-app", "Example_123!App", r"C:\Start Menu\Example App.lnk"]),
+            r#""C:\Program Files\topbar\topbar.exe" "--activate-app" "Example_123!App" "C:\Start Menu\Example App.lnk""#
+        );
+    }
 
     #[test]
     fn programs_are_told_from_shell_targets() {
